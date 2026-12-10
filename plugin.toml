@@ -1,6 +1,6 @@
 schema = 1
 id = "adb"
 name = "ADB Commands"
-version = "0.1.0"
-description = "ADB Idea for Tern: uninstall, kill, start, restart and clear the data of the Android app of the focused pane's Gradle project, from the palette (search \"ADB\") or the ADB Operations popup (⌃⇧A)."
+version = "0.1.1"
+description = "ADB Idea for Tern: uninstall, kill, start, restart and clear the data of the focused tab's Android app, from the palette (search \"ADB\"), ⌃⇧A then 1–6, or the ADB Operations popup (⌃⇧A twice)."
 window = "window.luau"

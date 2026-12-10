@@ -1,6 +1,6 @@
 -- ADB Idea for Tern. Each operation picks a device (asks only when several are connected), finds the app of
--- the focused pane's Gradle project on it, and runs one adb call. Palette rows sit in group "ADB Commands";
--- ⌃⇧A opens the numbered ADB Operations popup.
+-- the focused pane's tab (or its Gradle project) on it, and runs one adb call. Palette rows sit in group
+-- "ADB Commands"; ⌃⇧A then 1–6 runs an operation, ⌃⇧A twice opens the numbered ADB Operations popup.
 
 local GROUP = "ADB Commands"
 local ICON = "terminal"
@@ -174,76 +174,90 @@ local function app_ids(root: string): { string }
 	return ids
 end
 
-local function focused_cwd(cx: WindowCx): string
+local function focused_pane(cx: WindowCx): PaneInfo?
 	local pane = cx.session:focused()
-	local info = if pane then cx.session:pane(pane) else nil
-	return if info and info.cwd then info.cwd else ""
+	return if pane then cx.session:pane(pane) else nil
 end
 
-local function choose(cx: WindowCx, key: string, pkgs: { string }, placeholder: string, cb: (pkg: string, cx: WindowCx) -> ())
-	local items = {}
-	for _, p in pkgs do
-		table.insert(items, { label = p, pkg = p })
-	end
-	cx:pick({ items = items, placeholder = placeholder, icon = ICON }):next(function(item, _, cx2)
-		if item then
-			tern.kv.set(key, item.pkg)
-			cb(item.pkg, cx2 or cx)
-		end
-	end)
+-- The kv key of the focused pane's tab's app, nil for a parked or floating pane.
+local function tab_key(cx: WindowCx): string?
+	local info = focused_pane(cx)
+	return if info and info.tab then `tab:{info.tab}` else nil
 end
 
--- The project's app on `device`: its applicationId, or an installed variant of it (`.debug` suffixes, flavors);
--- asks when several are installed, or picks from the device's own apps outside a Gradle project. A choice is
--- remembered per project; `fresh` asks again.
+-- The app of the focused pane's tab on `device`: the one chosen for the tab, else the one chosen for the
+-- project, else the project's applicationId or an installed variant of it (`.debug` suffixes, flavors). Asks
+-- when several variants are installed, or outside a Gradle project from the device's own apps; a choice is
+-- remembered for the tab and as the project's default. `fresh` asks again, the project's apps first.
 local function pick_app(cx: WindowCx, device: Device, fresh: boolean, cb: (pkg: string, cx: WindowCx) -> ())
-	local root = gradle_root(focused_cwd(cx))
+	local info = focused_pane(cx)
+	local root = gradle_root(if info and info.cwd then info.cwd else "")
 	local ids = if root then app_ids(root) else {}
-	local key = "app:" .. (root or "")
-	local argv = { adb_path(), "-s", device.serial, "shell", "pm", "list", "packages" }
-	if #ids == 0 then
-		table.insert(argv, "-3")
-	end
-	run(cx, argv, function(r, cx2)
+	local project_key = "app:" .. (root or "")
+	local tkey = tab_key(cx)
+	run(cx, { adb_path(), "-s", device.serial, "shell", "pm", "list", "packages", "-3" }, function(r, cx2)
 		if r.status ~= 0 then
 			cx2:toast("error", `ADB: couldn't list apps on {device.label}`, output(r))
 			return
 		end
 		local installed: { [string]: boolean } = {}
-		local all: { string } = {}
+		local matches: { string } = {}
+		local others: { string } = {}
 		for pkg in r.stdout:gmatch("package:([%w%._]+)") do
 			installed[pkg] = true
-			table.insert(all, pkg)
-		end
-		table.sort(all)
-		local remembered = tern.kv.get(key)
-		if not fresh and type(remembered) == "string" and installed[remembered] then
-			cb(remembered, cx2)
-			return
-		end
-		if #ids == 0 then
-			if #all == 0 then
-				cx2:toast("error", `ADB: no apps installed on {device.label}`)
-				return
-			end
-			choose(cx2, key, all, `Which app on {device.label}?`, cb)
-			return
-		end
-		local matches: { string } = {}
-		for _, pkg in all do
+			local ours = false
 			for _, id in ids do
 				if pkg == id or pkg:sub(1, #id + 1) == id .. "." then
-					table.insert(matches, pkg)
+					ours = true
 					break
 				end
 			end
+			table.insert(if ours then matches else others, pkg)
 		end
-		if #matches == 0 then
+		table.sort(matches)
+		table.sort(others)
+		local current = if tkey then tern.kv.get(tkey) else nil
+		if not fresh then
+			local project = tern.kv.get(project_key)
+			local pkg = if type(current) == "string" and installed[current] then current
+				elseif type(project) == "string" and installed[project] then project
+				else nil
+			if pkg then
+				cb(pkg, cx2)
+				return
+			end
+		end
+		local function ask(runs: { { group: string?, pkgs: { string } } }, placeholder: string)
+			local items = {}
+			for _, run_ in runs do
+				for _, p in run_.pkgs do
+					table.insert(items, { label = p, group = run_.group, current = p == current, pkg = p })
+				end
+			end
+			if #items == 0 then
+				cx2:toast("error", `ADB: no apps installed on {device.label}`)
+				return
+			end
+			cx2:pick({ items = items, placeholder = placeholder, icon = ICON }):next(function(item, _, cx3)
+				if item then
+					if tkey then
+						tern.kv.set(tkey, item.pkg)
+					end
+					tern.kv.set(project_key, item.pkg)
+					cb(item.pkg, cx3 or cx2)
+				end
+			end)
+		end
+		if fresh then
+			ask({ { group = "This project", pkgs = matches }, { group = "Installed", pkgs = others } }, `App for this tab on {device.label}`)
+		elseif #ids == 0 then
+			ask({ { pkgs = others } }, `Which app on {device.label}?`)
+		elseif #matches == 0 then
 			cx2:toast("error", `ADB: {table.concat(ids, ", ")} isn't installed on {device.label}`)
 		elseif #matches == 1 then
 			cb(matches[1], cx2)
 		else
-			choose(cx2, key, matches, `Which variant on {device.label}?`, cb)
+			ask({ { pkgs = matches } }, `Which variant on {device.label}?`)
 		end
 	end)
 end
@@ -275,13 +289,16 @@ tern.command({
 	title = "ADB Commands",
 	icon = ICON,
 	group = GROUP,
-	keys = { "ctrl+shift+a" },
+	keys = { "ctrl+shift+a>ctrl+shift+a" },
 	run = function(cx)
 		local items = {}
 		for i, op in OPS do
 			table.insert(items, { label = `{i}. {op.title}`, op = op })
 		end
-		cx:pick({ items = items, placeholder = "ADB Operations Popup", icon = ICON, action = "run" }):next(function(item, _, cx2)
+		local key = tab_key(cx)
+		local pkg = if key then tern.kv.get(key) else nil
+		local placeholder = if type(pkg) == "string" then `ADB Operations Popup · {pkg}` else "ADB Operations Popup"
+		cx:pick({ items = items, placeholder = placeholder, icon = ICON, action = "run" }):next(function(item, _, cx2)
 			if item then
 				perform(cx2 or cx, item.op)
 			end
@@ -289,19 +306,23 @@ tern.command({
 	end,
 })
 
-for _, op in OPS do
-	tern.command({ id = op.id, title = op.title, icon = ICON, group = GROUP, run = function(cx) perform(cx, op) end })
+for i, op in OPS do
+	tern.command({ id = op.id, title = op.title, icon = ICON, group = GROUP, keys = { `ctrl+shift+a>{i}` }, run = function(cx) perform(cx, op) end })
 end
+
+tern.on("tab_closed", function(ev: TabEvent)
+	tern.kv.set(`tab:{ev.tab}`, nil)
+end)
 
 tern.command({
 	id = "choose-app",
-	title = "ADB Choose App…",
+	title = "ADB Choose App for This Tab…",
 	icon = ICON,
 	group = GROUP,
 	run = function(cx)
 		pick_device(cx, function(device, cx2)
 			pick_app(cx2, device, true, function(pkg, cx3)
-				cx3:toast("info", `ADB commands now use {pkg}`, device.label)
+				cx3:toast("info", `This tab's ADB commands now use {pkg}`, device.label)
 			end)
 		end)
 	end,
